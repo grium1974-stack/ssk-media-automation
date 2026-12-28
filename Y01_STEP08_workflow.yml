@@ -1,0 +1,22 @@
+# Review candidate only. Manual tests only; no active schedule or upload.
+# Proposed UTC cron: '0 9 * * *' (17:00 PHT daily)
+# Proposed UTC cron: '0 11 * * 0' (19:00 PHT Sunday)
+name: Y01 offline scheduler validation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: y01-offline-validation
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install Pillow
+      - run: python Y01_STEP08_FINAL.py --self-test
