@@ -1,0 +1,99 @@
+name: Y V2 Qwen Melo Korean review
+on:
+  workflow_dispatch:
+    inputs:
+      storage_confirmed:
+        description: 'Confirm at least 20 MB free artifact allowance'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: y-v2-qwen-melo-review
+  cancel-in-progress: false
+jobs:
+  samples:
+    if: github.event.repository.private == false && inputs.storage_confirmed == true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: custom
+            minutes: 25
+            python: '3.11'
+          - engine: design
+            minutes: 40
+            python: '3.11'
+          - engine: melo
+            minutes: 20
+            python: '3.9'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    env:
+      ENGINE: ${{ matrix.engine }}
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          if [ "$ENGINE" = melo ]; then
+            python -m pip install --no-cache-dir git+https://github.com/myshell-ai/MeloTTS.git
+            python -m unidic download
+          else
+            python -m pip install --no-cache-dir qwen-tts soundfile
+          fi
+      - name: Generate review samples
+        run: |
+          mkdir -p samples
+          python - <<'PY'
+          import os, time, wave
+          import torch
+          import soundfile as sf
+          import numpy as np
+          from pathlib import Path
+          torch.set_num_threads(4)
+          text = '안녕하세요. 에스에스 코필티비입니다. 오늘도 필리핀의 주요 소식을 전해드립니다. 마닐라와 세부의 생활 정보부터 교민 여러분께 필요한 경제 소식까지, 쉽고 정확하게 알려드리겠습니다.'
+          engine = os.environ['ENGINE']
+          def save(name, wav, sr):
+              a = np.asarray(wav)
+              assert np.isfinite(a).all() and np.max(np.abs(a)) > 0.0001
+              assert 1 < len(a)/sr <= 90
+              sf.write('samples/'+name+'.wav', a, sr, subtype='PCM_16')
+              print(name, len(a)/sr, flush=True)
+          if engine == 'melo':
+              from melo.api import TTS
+              model = TTS(language='KR', device='cpu')
+              model.tts_to_file(text, model.hps.data.spk2id['KR'], 'samples/Melo_KR.wav', speed=1.0)
+          else:
+              from qwen_tts import Qwen3TTSModel
+              model_id = 'Qwen/Qwen3-TTS-12Hz-' + ('0.6B-CustomVoice' if engine == 'custom' else '1.7B-VoiceDesign')
+              model = Qwen3TTSModel.from_pretrained(model_id, device_map='cpu', dtype=torch.float32, attn_implementation='eager')
+              if engine == 'custom':
+                  for speaker in ('Sohee','Ryan'):
+                      wavs,sr = model.generate_custom_voice(text=text, language='Korean', speaker=speaker, max_new_tokens=768)
+                      save('Qwen_'+speaker,wavs[0],sr)
+              else:
+                  for gender in ('Male','Female'):
+                      wavs,sr = model.generate_voice_design(text=text, language='Korean', instruct=f'Native standard Seoul Korean {gender.lower()} professional news anchor, clear pronunciation, calm authoritative tone, natural pauses, moderate pace.', max_new_tokens=768)
+                      save('Qwen_Design_'+gender,wavs[0],sr)
+          files = list(Path('samples').glob('*.wav'))
+          assert len(files) == (1 if engine == 'melo' else 2)
+          for p in files:
+              a,sr = sf.read(p)
+              assert np.isfinite(a).all() and np.max(np.abs(a)) > 0.0001
+              assert 1 < len(a)/sr <= 90
+              print(p.name, len(a)/sr, flush=True)
+          assert sum(p.stat().st_size for p in files) <= 6000000
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: korean-review-${{ matrix.engine }}
+          path: samples/*.wav
+          retention-days: 1
+          if-no-files-found: error
