@@ -1,0 +1,106 @@
+name: Y V2 fixed voice shorts review
+on:
+  workflow_dispatch:
+    inputs:
+      storage_confirmed:
+        description: Confirm at least 30 MB free artifact allowance
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    if: github.event.repository.private == false && inputs.storage_confirmed == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: korean-review-design
+          run-id: 52435041706
+          github-token: ${{ github.token }}
+          path: reference
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-nanum sox
+          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir qwen-tts soundfile pillow
+      - name: Clone and render review only
+        run: |
+          python - <<'PY'
+          import hashlib, json, wave, tempfile
+          from pathlib import Path
+          import numpy as np
+          import soundfile as sf
+          import torch
+          from PIL import Image, ImageDraw, ImageFont
+          from qwen_tts import Qwen3TTSModel
+          import Y01_STEP04_05 as media
+          ref=Path('reference/Qwen_Design_Male.wav')
+          assert hashlib.sha256(ref.read_bytes()).hexdigest()=='4c5c9271989a17cc25d73efb5cdb3af609b3925ee093d426ee704b2cb5e5b6ce'
+          ref_text='안녕하세요. 에스에스 코필티비입니다. 오늘도 필리핀의 주요 소식을 전해드립니다. 마닐라와 세부의 생활 정보부터 교민 여러분께 필요한 경제 소식까지, 쉽고 정확하게 알려드리겠습니다.'
+          lines=[
+          ('오늘의 브리핑','안녕하세요. 에스에스 코필티비입니다. 오늘은 필리핀 생활에 도움이 되는 세 가지 확인 방법을 소개합니다.'),
+          ('날씨 확인','첫째, 외출 전에는 필리핀 기상청의 공식 예보를 확인하고, 폭우나 강풍 안내가 있다면 이동 계획을 조정하세요.'),
+          ('교통 확인','둘째, 마닐라와 세부에서 이동할 때는 교통 당국의 공지와 목적지까지의 예상 이동 시간을 미리 확인하세요.'),
+          ('생활 정보','셋째, 환율과 생활 물가는 수시로 변할 수 있으므로 결제나 환전 전에 실제 적용되는 금액을 비교하세요.'),
+          ('마무리','오늘 영상은 음성과 자막을 확인하기 위한 검수용 안내입니다. 정확한 정보는 공식 기관에서 확인해 주세요. 감사합니다.')]
+          torch.set_num_threads(4)
+          model=Qwen3TTSModel.from_pretrained('Qwen/Qwen3-TTS-12Hz-0.6B-Base',device_map='cpu',dtype=torch.float32,attn_implementation='eager')
+          prompt=model.create_voice_clone_prompt(ref_audio=str(ref),ref_text=ref_text,x_vector_only_mode=False)
+          out=Path('review');out.mkdir(exist_ok=True)
+          font='/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf'
+          with tempfile.TemporaryDirectory() as tmp:
+              t=Path(tmp); clips=[]; cues=[]; elapsed=0
+              for i,(heading,line) in enumerate(lines):
+                  wavs,sr=model.generate_voice_clone(text=line,language='Korean',voice_clone_prompt=prompt,max_new_tokens=768)
+                  a=np.asarray(wavs[0]);assert np.isfinite(a).all() and np.max(np.abs(a))>0.0001
+                  raw=t/f'{i}_raw.wav';pcm=t/f'{i}.wav';sf.write(raw,a,sr)
+                  media.run('ffmpeg','-v','error','-y','-i',raw,'-ar','48000','-ac','1',pcm)
+                  with wave.open(str(pcm),'rb') as f: n=f.getnframes()
+                  duration=n/48000
+                  assert 1<duration<25
+                  # Align video frames to audio, adding at most 40 ms of silence.
+                  frames=(n+1919)//1920; ms=frames*40
+                  start=elapsed;elapsed+=ms
+                  cues.append(f'{i+1}\n{media.stamp(start)} --> {media.stamp(elapsed)}\n{line}\n')
+                  im=Image.new('RGB',(1080,1920),'#10243b');d=ImageDraw.Draw(im)
+                  def txt(y,s,size,color='white'):
+                      d.text((540,y),s,font=ImageFont.truetype(font,size),fill=color,anchor='mm')
+                  txt(180,'SS코필TV  |  NEWS',58,'#8ee4d2')
+                  d.rectangle((90,310,990,320),fill='#8ee4d2')
+                  txt(510,heading,92);txt(680,f'{i+1:02} / 05',52,'#8ee4d2')
+                  d.rounded_rectangle((85,900,995,1420),radius=30,fill='#203950')
+                  for j in range(0,len(line),18):txt(1010+(j//18)*70,line[j:j+18],45)
+                  txt(1650,'검수용 · 실제 뉴스 아님',43,'#ffd078')
+                  png=t/f'{i}.png';im.save(png);clip=t/f'{i}.mp4'
+                  media.run('ffmpeg','-v','error','-y','-loop','1','-framerate','25','-i',png,'-i',pcm,'-af','apad','-t',str(ms/1000),'-c:v','libx264','-preset','fast','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-ar','48000',clip)
+                  clips.append(clip)
+                  print(i,duration,flush=True)
+              listing=t/'list.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in clips))
+              target=out/'Y_V2_FIXED_VOICE_REVIEW.mp4'
+              media.run('ffmpeg','-v','error','-y','-f','concat','-safe','1','-i',listing,'-c','copy','-movflags','+faststart',target)
+              (out/'Y_V2_FIXED_VOICE_REVIEW.srt').write_text('\n'.join(cues),encoding='utf-8')
+              p=media.probe(target);v=next(s for s in p['streams'] if s['codec_type']=='video');a=next(s for s in p['streams'] if s['codec_type']=='audio')
+              actual=float(p['format']['duration'])
+              assert (v['width'],v['height'],v['codec_name'],a['codec_name'])==(1080,1920,'h264','aac')
+              assert abs(actual-elapsed/1000)<.35
+              report=dict(status='EDITOR_REVIEW_REQUIRED' if 45<=actual<=60 else 'DURATION_HOLD',duration=actual,subtitleEnd=elapsed/1000,publicationAllowed=False,actualUploads=0,geminiCalls=0,voiceSimilarity='HUMAN_REVIEW_REQUIRED')
+              (out/'review.json').write_text(json.dumps(report,indent=2))
+              assert sum(p.stat().st_size for p in out.iterdir())<20000000
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixed-voice-shorts-review
+          path: review/
+          retention-days: 1
+          if-no-files-found: error
